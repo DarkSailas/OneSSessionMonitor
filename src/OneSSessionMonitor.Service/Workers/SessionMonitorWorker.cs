@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OneSSessionMonitor.Core.Models;
@@ -61,13 +61,13 @@ public sealed class SessionMonitorWorker(
 
                     cleanerState.RecordReport(report);
 
-                    logger.LogInformation("Сканирование завершено за {Ms} мс. Найдено сеансов: {Total}, Спящих: {Sleeping}, Отобрано: {Eligible}, Завершено: {Success}, Ошибок: {Errors}",
+                    logger.LogInformation("Сканирование завершено за {Ms} мс. Найдено сеансов: {Total}, Спящих: {Sleeping}, Отобрано: {Eligible}, Завершено: {Success}, Ошибок: {Errors}, DryRun: {DryRun}",
                         report.Duration.TotalMilliseconds,
                         report.TotalSessionsFound,
                         report.TotalSleepingSessions,
                         report.FilteredForTerminationCount,
-                        report.SuccessfullyTerminatedCount,
-                        report.FailedTerminationsCount);
+                        report.IsDryRun ? 0 : report.SuccessfullyTerminatedCount,
+                        report.FailedTerminationsCount, report.IsDryRun);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

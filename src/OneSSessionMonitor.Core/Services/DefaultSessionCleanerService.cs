@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using OneSSessionMonitor.Core.Models;
@@ -17,6 +17,8 @@ public sealed class DefaultSessionMonitorService(
     {
         ArgumentNullException.ThrowIfNull(servers);
 
+        Exception? firstFailure = null;
+        bool anySuccess = false;
         foreach (var server in servers)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -28,9 +30,11 @@ public sealed class DefaultSessionMonitorService(
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger?.LogError(ex, "Ошибка получения списка кластеров с сервера '{Host}:{Port}' через RAS", server.Host, server.RasPort);
+                firstFailure ??= ex;
                 continue;
             }
 
+            if (clusters.Count == 0) anySuccess = true;
             foreach (var cluster in clusters)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -42,15 +46,20 @@ public sealed class DefaultSessionMonitorService(
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     logger?.LogError(ex, "Ошибка получения сеансов кластера '{ClusterName}' на сервере '{Host}'", cluster.ClusterName, server.Host);
+                    firstFailure ??= ex;
                     continue;
                 }
 
+                anySuccess = true;
                 foreach (var session in sessions)
                 {
                     yield return session;
                 }
             }
         }
+
+        if (!anySuccess && firstFailure != null)
+            throw new InvalidOperationException($"Не удалось опросить ни одного кластера. {firstFailure.Message}", firstFailure);
     }
 
     public async ValueTask<CleanSummaryReport> ExecuteCleanAsync(
@@ -163,8 +172,8 @@ public sealed class DefaultSessionMonitorService(
             ExecutedAt: DateTime.Now
         );
 
-        logger?.LogInformation("Очистка сеансов завершена за {ElapsedMs} мс. Найдено сеансов: {Total}, Спящих: {Sleeping}, Отобрано: {Eligible}, Завершено: {Success}, Ошибок: {Fail}",
-            sw.ElapsedMilliseconds, totalFound, totalSleeping, eligibleToKill.Count, successCount, failCount);
+        logger?.LogInformation("Очистка сеансов завершена за {ElapsedMs} мс. Найдено сеансов: {Total}, Спящих: {Sleeping}, Отобрано: {Eligible}, Завершено: {Success}, Ошибок: {Fail}, DryRun: {DryRun}",
+            sw.ElapsedMilliseconds, totalFound, totalSleeping, eligibleToKill.Count, dryRun ? 0 : successCount, failCount, dryRun);
 
         return report;
     }

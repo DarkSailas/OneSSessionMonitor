@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Collections.Specialized;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -39,6 +41,13 @@ public sealed class GuiSessionState
     public bool ShowAllUsers { get; set; } = false;
     public bool AutoRefreshEnabled { get; set; } = true;
     public int AutoRefreshSeconds { get; set; } = AutoRefreshInterval.DefaultSeconds;
+    public GuiWindowPlacement? WindowPlacement { get; set; }
+}
+
+public sealed record GuiWindowPlacement(double Width, double Height, bool IsMaximized)
+{
+    internal bool HasValidSize =>
+        double.IsFinite(Width) && Width > 0 && double.IsFinite(Height) && Height > 0;
 }
 
 public partial class MainWindow : Window
@@ -52,10 +61,19 @@ public partial class MainWindow : Window
     private bool _isSettingsDirty = false;
 
     private readonly List<V8SessionInfo> _allSessions = [];
-    private readonly ObservableCollection<V8SessionInfo> _viewSessions = [];
+    private readonly SessionRows _viewSessions = new();
+    private readonly ConcurrentQueue<string> _racLog = new();
+    private readonly DispatcherTimer _racLogTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+    private readonly DispatcherTimer _filterTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+    private bool _updatingFilters = true;
+    private bool _hasSnapshot;
+    private bool _exportInProgress;
+    private string? _savedBase;
+    private string? _savedApp;
 
     private string _currentStatusFilter = "ALL"; // "ALL", "SLEEPING", "FROZEN", "ACTIVE", "SLK"
     private readonly string _stateFilePath = Path.Combine(AppContext.BaseDirectory, "gui_state.json");
+    private WindowState _lastVisibleWindowState;
 
     private static readonly string[] ScheduleModeNames = ["Через интервал", "Ежедневно в указанное время"];
     private static readonly string[] ScheduleUnitNames = ["минут", "часов"];
@@ -81,12 +99,24 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private void EndOperation() => _operationRunning = false;
+    private void EndOperation()
+    {
+        _operationRunning = false;
+        UpdateSelectionActions();
+    }
+
+    private void GridSessions_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateSelectionActions();
+
+    private void UpdateSelectionActions()
+    {
+        if (BtnTerminateSelected != null && GridSessions != null)
+            BtnTerminateSelected.IsEnabled = !_operationRunning && GridSessions.SelectedItems.Count > 0;
+    }
 
     public MainWindow()
     {
         InitializeComponent();
-        TxtAppVersion.Text = $"v{typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.5.2"}";
+        TxtAppVersion.Text = $"v{typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "—"}";
         TxtAppBuildDate.Text = GetAppBuildTimestamp();
 
         _cleanerService = App.ServiceProvider.GetRequiredService<ISessionMonitorService>();
@@ -104,8 +134,20 @@ public partial class MainWindow : Window
         RacProcessExecutor.OnRacLog += HandleRacLogMessage;
 
         LoadSettingsToUi();
-        RestoreGuiSessionState();
+        RestoreWindowPlacement(RestoreGuiSessionState()?.WindowPlacement);
+        if (_options.DryRun)
+        {
+            ChkDryRun.IsChecked = true;
+            ChkDryRun.IsEnabled = false;
+            ChkDryRun.ToolTip = "Симуляция очистки включена в appsettings.json";
+            ToolTipService.SetShowOnDisabled(ChkDryRun, true);
+        }
         HookUpSettingsDirtyTracking();
+        _filterTimer.Tick += (_, _) => FilterChanged_Handler(this, EventArgs.Empty);
+        _updatingFilters = false;
+        ApplyFilter();
+        _racLogTimer.Tick += (_, _) => FlushRacLog();
+        _racLogTimer.Start();
 
         _scheduleTimer.Tick += ScheduleTimer_Tick;
         RestartSchedule();
@@ -125,6 +167,9 @@ public partial class MainWindow : Window
     {
         _scheduleTimer.Stop();
         _autoRefreshTimer.Stop();
+        _filterTimer.Stop();
+        _racLogTimer.Stop();
+        RacProcessExecutor.OnRacLog -= HandleRacLogMessage;
         _lifetimeCts.Cancel();
         SaveGuiSessionState();
     }
@@ -199,7 +244,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            TxtAutoRefreshSeconds.Foreground = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+            TxtAutoRefreshSeconds.Foreground = (Brush)FindResource("StatusFrozenFg");
         }
 
         if (valid && AutoRefreshInterval.Get(enabled, seconds) is { } interval)
@@ -218,7 +263,7 @@ public partial class MainWindow : Window
         _autoRefreshTimer.Stop();
         try
         {
-            await RefreshSessionsInternalAsync(interactive: false, keepView: true);
+            await RefreshSessionsInternalAsync(keepView: true);
         }
         catch (Exception ex)
         {
@@ -244,16 +289,6 @@ public partial class MainWindow : Window
         }
 
         return null;
-    }
-
-    private static bool ResolveIndustryLicense(V8SessionInfo session, SlkServerStatus slkStatus)
-    {
-        if (!slkStatus.IsConnected || slkStatus.ActiveSessions.Count == 0) return session.HasIndustryLicense;
-
-        return slkStatus.ActiveSessions.Any(s =>
-            (s.SessionId.HasValue && s.SessionId.Value == session.SessionId) ||
-            (!string.IsNullOrWhiteSpace(s.UserName) && !string.IsNullOrWhiteSpace(session.UserName) &&
-             (session.UserName.Contains(s.UserName, StringComparison.OrdinalIgnoreCase) || s.UserName.Contains(session.UserName, StringComparison.OrdinalIgnoreCase))));
     }
 
     private void ShowSlkStatus(SlkServerStatus slkStatus, int industryLic)
@@ -301,7 +336,7 @@ public partial class MainWindow : Window
         string text = CfgNewServer.Text.Trim();
         if (!TryParseServerAddress(text, out var endpoint))
         {
-            MessageBox.Show(this, "Укажите адрес сервера в формате «хост» или «хост:порт RAS» (порт от 1 до 65535).", "Дополнительный сервер", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "Укажите адрес сервера в формате «хост» или «хост:порт RAS» (порт от 1 до 65535).", "Дополнительный сервер", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -341,7 +376,7 @@ public partial class MainWindow : Window
 
     // ── Обновление программы ───────────────────────────────────────────────
 
-    private async void VersionBadge_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private async void VersionBadge_Click(object sender, RoutedEventArgs e)
     {
         await CheckForUpdatesAsync(manual: true);
     }
@@ -386,7 +421,7 @@ public partial class MainWindow : Window
             BtnTerminateSelected.IsEnabled = false;
             buttonsLocked = true;
             TxtStatusMessage.Text = $"Загрузка обновления {update.Version.ToString(3)}...";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16));
+            DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
 
             await GuiUpdateInstaller.InstallAsync(_updateClient, update, AppContext.BaseDirectory, Path.GetFileName(exePath), token);
             RacProcessExecutor.Log($"[ОБНОВЛЕНИЕ] Установлена версия {update.Version.ToString(3)}, перезапуск.");
@@ -402,7 +437,7 @@ public partial class MainWindow : Window
                 RacProcessExecutor.Log($"[ОБНОВЛЕНИЕ] Не удалось перезапустить программу: {ex.Message}");
                 MessageBox.Show(this,
                     $"Версия {update.Version.ToString(3)} установлена, но перезапустить программу не удалось:\n{ex.Message}\n\nЗапустите её вручную.",
-                    "Обновление", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    "Обновление", MessageBoxButton.OK, MessageBoxImage.Information);
             }
 
             Application.Current.Shutdown();
@@ -416,12 +451,12 @@ public partial class MainWindow : Window
             RacProcessExecutor.Log($"[ОБНОВЛЕНИЕ] Ошибка: {ex.Message}");
             if (manual || buttonsLocked)
             {
-                MessageBox.Show(this, $"Не удалось выполнить обновление:\n{ex.Message}", "Обновление", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Не удалось выполнить обновление:\n{ex.Message}", "Обновление", MessageBoxButton.OK, MessageBoxImage.None);
             }
             if (buttonsLocked)
             {
                 TxtStatusMessage.Text = "Обновление не установлено.";
-                DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+                DotStatus.Fill = (Brush)FindResource("StatusFrozenFg");
             }
         }
         finally
@@ -430,14 +465,37 @@ public partial class MainWindow : Window
             {
                 BtnRefresh.IsEnabled = true;
                 BtnCleanSleeping.IsEnabled = true;
-                BtnTerminateSelected.IsEnabled = true;
+                UpdateSelectionActions();
                 EndOperation();
             }
             _updateCheckRunning = false;
         }
     }
 
-    private void RestoreGuiSessionState()
+    private void RestoreWindowPlacement(GuiWindowPlacement? placement)
+    {
+        var workArea = SystemParameters.WorkArea;
+        MinWidth = Math.Min(MinWidth, workArea.Width);
+        MinHeight = Math.Min(MinHeight, workArea.Height);
+        var savedPlacement = placement is { HasValidSize: true } ? placement : null;
+        Width = Math.Clamp(savedPlacement?.Width ?? Width, MinWidth, workArea.Width);
+        Height = Math.Clamp(savedPlacement?.Height ?? Height, MinHeight, workArea.Height);
+        Left = workArea.Left + (workArea.Width - Width) / 2;
+        Top = workArea.Top + (workArea.Height - Height) / 2;
+        WindowState = savedPlacement?.IsMaximized == false ? WindowState.Normal : WindowState.Maximized;
+        _lastVisibleWindowState = WindowState;
+    }
+
+    protected override void OnStateChanged(EventArgs e)
+    {
+        if (WindowState != WindowState.Minimized)
+        {
+            _lastVisibleWindowState = WindowState;
+        }
+        base.OnStateChanged(e);
+    }
+
+    private GuiSessionState? RestoreGuiSessionState()
     {
         try
         {
@@ -447,6 +505,8 @@ public partial class MainWindow : Window
                 var state = JsonSerializer.Deserialize<GuiSessionState>(json);
                 if (state != null)
                 {
+                    _savedBase = state.SelectedBase;
+                    _savedApp = state.SelectedApp;
                     TxtSearchFilter.Text = state.SearchFilter ?? string.Empty;
                     _currentStatusFilter = state.SelectedStatusFilter ?? "ALL";
                     ChkDryRun.IsChecked = state.IsDryRun;
@@ -459,28 +519,35 @@ public partial class MainWindow : Window
                     ChipFrozen.IsChecked = _currentStatusFilter == "FROZEN";
                     ChipActive.IsChecked = _currentStatusFilter == "ACTIVE";
                     ChipSlk.IsChecked = _currentStatusFilter == "SLK";
+                    return state;
                 }
             }
         }
         catch { }
+        return null;
     }
 
     private void SaveGuiSessionState()
     {
         try
         {
+            var bounds = RestoreBounds;
             var state = new GuiSessionState
             {
                 SearchFilter = TxtSearchFilter.Text,
-                SelectedBase = CmbBaseFilter?.SelectedItem as string ?? "Все базы",
-                SelectedApp = CmbAppFilter?.SelectedItem as string ?? "Все клиенты",
+                SelectedBase = CmbBaseFilter?.SelectedItem as string ?? _savedBase ?? "Все базы",
+                SelectedApp = CmbAppFilter?.SelectedItem as string ?? _savedApp ?? "Все клиенты",
                 SelectedStatusFilter = _currentStatusFilter,
                 IsDryRun = ChkDryRun.IsChecked == true,
                 ShowAllUsers = TglShowAllUsers.IsChecked == true,
                 AutoRefreshEnabled = ChkAutoRefresh.IsChecked == true,
                 AutoRefreshSeconds = AutoRefreshInterval.TryParseSeconds(TxtAutoRefreshSeconds.Text, out int autoRefreshSeconds)
                     ? autoRefreshSeconds
-                    : AutoRefreshInterval.DefaultSeconds
+                    : AutoRefreshInterval.DefaultSeconds,
+                WindowPlacement = new GuiWindowPlacement(
+                    bounds.IsEmpty ? Width : bounds.Width,
+                    bounds.IsEmpty ? Height : bounds.Height,
+                    _lastVisibleWindowState == WindowState.Maximized)
             };
             string json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(_stateFilePath, json);
@@ -525,6 +592,29 @@ public partial class MainWindow : Window
         SetSettingsDirty(false);
     }
 
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!SessionsTab.IsSelected) return;
+
+        var modifiers = Keyboard.Modifiers;
+        if ((e.Key == Key.F5 && modifiers == ModifierKeys.None)
+            || (e.Key == Key.R && modifiers == ModifierKeys.Control))
+        {
+            e.Handled = true;
+            if (BtnRefresh.IsEnabled) BtnRefresh_Click(sender, e);
+        }
+        else if (e.Key == Key.E && modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            if (BtnExportExcel.IsEnabled) BtnExportExcel_Click(sender, e);
+        }
+        else if (e.Key == Key.Escape && modifiers == ModifierKeys.None && TxtSearchFilter.IsKeyboardFocusWithin)
+        {
+            e.Handled = true;
+            BtnResetFilters_Click(sender, e);
+        }
+    }
+
     private async void BtnRefresh_Click(object sender, RoutedEventArgs e)
     {
         if (!TryBeginOperation()) return;
@@ -540,49 +630,62 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Опрашивает серверы и перестраивает таблицу. При interactive = false (запуск по расписанию)
-    /// ошибка пишется в журнал без диалога, чтобы не блокировать следующие запуски.
+    /// Опрашивает серверы и перестраивает таблицу. Ошибки отображаются в статусе и журнале.
     /// При keepView = true (автообновление) таблица не очищается на время опроса, а выделение и прокрутка
     /// сохраняются; если опрос не удался, на экране остаются прежние данные.
     /// </summary>
-    private async Task RefreshSessionsInternalAsync(bool interactive = true, bool keepView = false)
+    private async Task RefreshSessionsInternalAsync(bool keepView = false)
     {
-        _scanCts?.Cancel();
-        _scanCts = new CancellationTokenSource();
-        var token = _scanCts.Token;
+        using var scan = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _scanCts = scan;
+        var token = scan.Token;
 
         BtnRefresh.IsEnabled = false;
         BtnCleanSleeping.IsEnabled = false;
         BtnTerminateSelected.IsEnabled = false;
         if (BtnCancelScan != null) BtnCancelScan.Visibility = Visibility.Visible;
+        SetRasStatus("Опрос…", "TextSecondary");
         TxtStatusMessage.Text = "Опрос кластеров 1С через протокол RAS и сервера СЛК...";
-        DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16)); // Orange
+        DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
 
         try
         {
-            if (!keepView)
+            var options = _options;
+            var (sessions, slkStatus) = await Task.Run(async () =>
             {
-                _allSessions.Clear();
-                _viewSessions.Clear();
-            }
-
-            // 1. Опрос сервера СЛК
-            var slkTask = _slkClient.GetSlkStatusAsync(_options.SlkServerEndpoint, _options.SlkUser, _options.SlkPassword, token);
-
-            // 2. Опрос серверов 1С через RAS
-            var endpoints = _options.GetEndpoints();
-            int count = 0;
-            int sleeping = 0;
-            int frozen = 0;
-            int industryLic = 0;
-
-            var rawSessions = new List<V8SessionInfo>();
-            await foreach (var session in _cleanerService.DiscoverSessionsAsync(endpoints, token))
-            {
-                rawSessions.Add(session);
-            }
-
-            var slkStatus = await slkTask;
+                var slk = _slkClient.GetSlkStatusAsync(options.SlkServerEndpoint, options.SlkUser, options.SlkPassword, token).AsTask();
+                var discovery = CollectSessionsAsync(options.GetEndpoints(), token);
+                await Task.WhenAll(slk, discovery).ConfigureAwait(false);
+                var status = await slk.ConfigureAwait(false);
+                var rows = await discovery.ConfigureAwait(false);
+                var ids = status.ActiveSessions.Where(s => s.SessionId.HasValue).Select(s => s.SessionId!.Value).ToHashSet();
+                var names = status.ActiveSessions.Select(s => s.UserName).Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var matches = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var row = rows[i];
+                    bool hasSlk = row.HasIndustryLicense;
+                    if (status.IsConnected && status.ActiveSessions.Count > 0)
+                    {
+                        hasSlk = ids.Contains(row.SessionId);
+                        if (!hasSlk && !string.IsNullOrWhiteSpace(row.UserName))
+                        {
+                            if (!matches.TryGetValue(row.UserName, out var userMatch))
+                            {
+                                userMatch = names.Any(name => row.UserName.Contains(name, StringComparison.OrdinalIgnoreCase) ||
+                                    name.Contains(row.UserName, StringComparison.OrdinalIgnoreCase));
+                                matches[row.UserName] = userMatch;
+                            }
+                            hasSlk = userMatch;
+                        }
+                    }
+                    rows[i] = row with { HasIndustryLicense = hasSlk };
+                }
+                return (rows, status);
+            }, token);
+            token.ThrowIfCancellationRequested();
 
             var selectedKeys = keepView
                 ? GridSessions.SelectedItems.OfType<V8SessionInfo>().Select(SessionKey).ToHashSet()
@@ -591,20 +694,13 @@ public partial class MainWindow : Window
             double scrollOffset = scrollViewer?.VerticalOffset ?? 0;
 
             _allSessions.Clear();
-
-            // Точное сопоставление сеансов с лицензиями СЛК
-            foreach (var session in rawSessions)
-            {
-                bool hasSlk = ResolveIndustryLicense(session, slkStatus);
-
-                var finalSession = session with { HasIndustryLicense = hasSlk };
-                _allSessions.Add(finalSession);
-
-                count++;
-                if (finalSession.Hibernate) sleeping++;
-                if (finalSession.IsFrozen) frozen++;
-                if (finalSession.HasIndustryLicense) industryLic++;
-            }
+            _allSessions.AddRange(sessions);
+            _hasSnapshot = true;
+            int count = sessions.Count;
+            int sleeping = sessions.Count(s => s.Hibernate);
+            int frozen = sessions.Count(s => s.IsFrozen);
+            int industryLic = sessions.Count(s => s.HasIndustryLicense);
+            SetRasStatus("Опрос выполнен", "StatusActiveFg");
 
             ShowSlkStatus(slkStatus, industryLic);
 
@@ -613,9 +709,11 @@ public partial class MainWindow : Window
             TxtFrozenSessions.Text = frozen.ToString();
 
             TxtStatusMessage.Text = $"Обновлено в {DateTime.Now:HH:mm:ss}. Всего: {count}, Спящих: {sleeping}, Зависших: {frozen}, СЛК: {industryLic}.";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)); // Green
+            DotStatus.Fill = (Brush)FindResource("StatusActiveFg");
 
-            PopulateDropdowns();
+            _updatingFilters = true;
+            try { PopulateDropdowns(); }
+            finally { _updatingFilters = false; }
             UpdateChipCounters();
             ApplyFilter();
 
@@ -629,48 +727,57 @@ public partial class MainWindow : Window
 
             if (scrollViewer != null && scrollOffset > 0)
             {
-                GridSessions.UpdateLayout();
-                scrollViewer.ScrollToVerticalOffset(scrollOffset);
+                _ = Dispatcher.BeginInvoke(() => scrollViewer.ScrollToVerticalOffset(scrollOffset), DispatcherPriority.Loaded);
             }
         }
         catch (OperationCanceledException)
         {
+            SetRasStatus("Опрос отменён", "TextSecondary");
             TxtStatusMessage.Text = "Сканирование остановлено пользователем.";
             DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xA1, 0xA1, 0xAA));
         }
         catch (Exception ex)
         {
+            SetRasStatus("Ошибка опроса", "StatusFrozenFg");
             TxtStatusMessage.Text = "Ошибка при опросе серверов RAS.";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)); // Red
-            if (interactive)
-            {
-                MessageBox.Show(this, $"Ошибка опроса серверов RAS:\n{ex.Message}", "Ошибка подключения к RAS", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            else
-            {
-                RacProcessExecutor.Log($"[ОШИБКА ОПРОСА] {ex.Message}");
-            }
+            DotStatus.Fill = (Brush)FindResource("StatusFrozenFg");
+            RacProcessExecutor.Log($"[ОШИБКА ОПРОСА] {ex.Message}");
         }
         finally
         {
+            _scanCts = null;
             BtnRefresh.IsEnabled = true;
             BtnCleanSleeping.IsEnabled = true;
-            BtnTerminateSelected.IsEnabled = true;
+            UpdateSelectionActions();
             if (BtnCancelScan != null) BtnCancelScan.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private async Task<List<V8SessionInfo>> CollectSessionsAsync(IReadOnlyList<OneCServerEndpoint> endpoints, CancellationToken token)
+    {
+        var sessions = new List<V8SessionInfo>();
+        await foreach (var session in _cleanerService.DiscoverSessionsAsync(endpoints, token).ConfigureAwait(false))
+            sessions.Add(session);
+        return sessions;
+    }
+
+    private void SetRasStatus(string message, string brush)
+    {
+        TxtRasStatus.Text = message;
+        RasLed.Fill = (Brush)FindResource(brush);
     }
 
     private void BtnCancelScan_Click(object sender, RoutedEventArgs e)
     {
         _scanCts?.Cancel();
         TxtStatusMessage.Text = "Остановка сканирования...";
-        DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+        DotStatus.Fill = (Brush)FindResource("StatusFrozenFg");
     }
 
     private void PopulateDropdowns()
     {
-        var currentBase = CmbBaseFilter.SelectedItem as string;
-        var currentApp = CmbAppFilter.SelectedItem as string;
+        var currentBase = CmbBaseFilter.SelectedItem as string ?? _savedBase;
+        var currentApp = CmbAppFilter.SelectedItem as string ?? _savedApp;
 
         var bases = new List<string> { "Все базы" };
         bases.AddRange(_allSessions.Select(s => s.InfoBaseName).Where(b => !string.IsNullOrEmpty(b)).Distinct().OrderBy(b => b));
@@ -681,6 +788,7 @@ public partial class MainWindow : Window
         apps.AddRange(_allSessions.Select(s => s.AppId).Where(a => !string.IsNullOrEmpty(a)).Distinct().OrderBy(a => a));
         CmbAppFilter.ItemsSource = apps;
         CmbAppFilter.SelectedItem = apps.Contains(currentApp ?? "") ? currentApp : "Все клиенты";
+        _savedBase = _savedApp = null;
     }
 
     private void UpdateChipCounters()
@@ -691,11 +799,11 @@ public partial class MainWindow : Window
         int active = _allSessions.Count(s => !s.Hibernate && !s.IsFrozen);
         int slk = _allSessions.Count(s => s.HasIndustryLicense);
 
-        ChipAll.Content = $"ВСЕ ({total})";
-        ChipSleeping.Content = $"СПЯЩИЕ ({sleeping})";
-        ChipFrozen.Content = $"ЗАВИСШИЕ ({frozen})";
-        ChipActive.Content = $"АКТИВНЫЕ ({active})";
-        ChipSlk.Content = $"СЛК ЛИЦЕНЗИИ ({slk})";
+        ChipAll.Content = $"Все ({total})";
+        ChipSleeping.Content = $"Спящие ({sleeping})";
+        ChipFrozen.Content = $"Зависшие ({frozen})";
+        ChipActive.Content = $"Активные ({active})";
+        ChipSlk.Content = $"СЛК ({slk})";
     }
 
     private async void BtnCleanSleeping_Click(object sender, RoutedEventArgs e)
@@ -705,12 +813,12 @@ public partial class MainWindow : Window
 
         try
         {
-            bool dryRun = ChkDryRun.IsChecked == true;
+            bool dryRun = ChkDryRun.IsChecked == true || _options.DryRun;
 
             if (!dryRun)
             {
                 var res = MessageBox.Show(this, "Вы действительно хотите завершить спящие сеансы 1С?",
-                    "Подтверждение", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    "Подтверждение", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (res != MessageBoxResult.Yes) return;
             }
 
@@ -734,7 +842,7 @@ public partial class MainWindow : Window
         BtnCleanSleeping.IsEnabled = false;
         BtnTerminateSelected.IsEnabled = false;
         TxtStatusMessage.Text = $"{actionName} выполняется...";
-        DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16));
+        DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
 
         try
         {
@@ -743,26 +851,28 @@ public partial class MainWindow : Window
             var criteria = _options.GetCriteria() with { MinHibernateDuration = TimeSpan.FromMinutes(minMinutes) };
 
             RacProcessExecutor.Log($"=== ЗАПУСК ОЧИСТКИ СПЯЩИХ СЕАНСОВ (Порог неактивности: {minMinutes} мин, DryRun: {dryRun}) ===");
-            var report = await _cleanerService.ExecuteCleanAsync(endpoints, criteria, dryRun, _lifetimeCts.Token);
+            var report = await Task.Run(async () => await _cleanerService.ExecuteCleanAsync(endpoints, criteria, dryRun, _lifetimeCts.Token));
             _cleanerState.RecordReport(report);
 
-            RacProcessExecutor.Log($"[ИТОГ ОЧИСТКИ]: Найдено сеансов: {report.TotalSessionsFound}, Спящих: {report.TotalSleepingSessions}, Отобрано по критериям: {report.FilteredForTerminationCount}, Завершено: {report.SuccessfullyTerminatedCount}, Ошибок: {report.FailedTerminationsCount}");
+            RacProcessExecutor.Log($"[ИТОГ ОЧИСТКИ]: Найдено сеансов: {report.TotalSessionsFound}, Спящих: {report.TotalSleepingSessions}, Отобрано по критериям: {report.FilteredForTerminationCount}, Завершено: {(dryRun ? 0 : report.SuccessfullyTerminatedCount)}, Ошибок: {report.FailedTerminationsCount}");
 
             if (report.FilteredForTerminationCount == 0)
             {
                 TxtStatusMessage.Text = $"Нет спящих сеансов, подходящих под критерии (порог сна: {minMinutes} мин). Уменьшите порог в Настройках.";
-                DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16));
+                DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
             }
             else
             {
-                TxtStatusMessage.Text = $"Очистка завершена. Отобрано: {report.FilteredForTerminationCount}, Завершено: {report.SuccessfullyTerminatedCount}, Ошибок: {report.FailedTerminationsCount}";
+                TxtStatusMessage.Text = dryRun
+                    ? $"Симуляция завершена. Отобрано сеансов: {report.FilteredForTerminationCount}."
+                    : $"Очистка завершена. Отобрано: {report.FilteredForTerminationCount}, Завершено: {report.SuccessfullyTerminatedCount}, Ошибок: {report.FailedTerminationsCount}";
                 DotStatus.Fill = report.FailedTerminationsCount > 0
-                    ? new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44))
-                    : new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+                    ? (Brush)FindResource("StatusFrozenFg")
+                    : (Brush)FindResource("StatusActiveFg");
             }
 
             // Автоматическое мгновенное обновление таблицы
-            await RefreshSessionsInternalAsync(interactive);
+            await RefreshSessionsInternalAsync();
         }
         catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
         {
@@ -772,17 +882,17 @@ public partial class MainWindow : Window
         {
             RacProcessExecutor.Log($"[ОШИБКА ОЧИСТКИ] {ex.Message}");
             TxtStatusMessage.Text = $"Ошибка выполнения очистки: {ex.Message}";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+            DotStatus.Fill = (Brush)FindResource("StatusFrozenFg");
             if (interactive)
             {
-                MessageBox.Show(this, $"Ошибка выполнения очистки:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Ошибка выполнения очистки:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.None);
             }
         }
         finally
         {
             BtnRefresh.IsEnabled = true;
             BtnCleanSleeping.IsEnabled = true;
-            BtnTerminateSelected.IsEnabled = true;
+            UpdateSelectionActions();
         }
     }
 
@@ -800,7 +910,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var confirm = MessageBox.Show(this, $"Вы действительно хотите ПРИНУДИТЕЛЬНО завершить выбранные сеансы ({selected.Count} шт.) независимо от их статуса?", "Принудительное завершение", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var confirm = MessageBox.Show(this, $"Вы действительно хотите ПРИНУДИТЕЛЬНО завершить выбранные сеансы ({selected.Count} шт.) независимо от их статуса?", "Принудительное завершение", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (confirm != MessageBoxResult.Yes) return;
 
             await TerminateSessionsAsync(selected);
@@ -817,7 +927,7 @@ public partial class MainWindow : Window
         BtnCleanSleeping.IsEnabled = false;
         BtnTerminateSelected.IsEnabled = false;
         TxtStatusMessage.Text = "Завершение выбранных сеансов...";
-        DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16));
+        DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
 
         int success = 0;
         int failed = 0;
@@ -869,8 +979,8 @@ public partial class MainWindow : Window
 
             TxtStatusMessage.Text = $"Завершено выбранных сеансов: {success}, Ошибок: {failed}";
             DotStatus.Fill = failed > 0
-                ? new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44))
-                : new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+                ? (Brush)FindResource("StatusFrozenFg")
+                : (Brush)FindResource("StatusActiveFg");
 
             // Автоматическое мгновенное обновление таблицы
             await RefreshSessionsInternalAsync();
@@ -880,7 +990,7 @@ public partial class MainWindow : Window
                 string details = errors.Count > 0
                     ? "\n\n" + string.Join("\n", errors) + (failed > errors.Count ? $"\n… и ещё {failed - errors.Count}" : string.Empty)
                     : string.Empty;
-                MessageBox.Show(this, $"Завершено сеансов: {success}, не удалось завершить: {failed}.{details}\n\nПодробности — на вкладке журнала.", "Завершение сеансов", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, $"Завершено сеансов: {success}, не удалось завершить: {failed}.{details}\n\nПодробности — на вкладке журнала.", "Завершение сеансов", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
         catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
@@ -889,13 +999,13 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Ошибка завершения сеансов:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Ошибка завершения сеансов:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.None);
         }
         finally
         {
             BtnRefresh.IsEnabled = true;
             BtnCleanSleeping.IsEnabled = true;
-            BtnTerminateSelected.IsEnabled = true;
+            UpdateSelectionActions();
         }
     }
 
@@ -917,14 +1027,26 @@ public partial class MainWindow : Window
         SaveGuiSessionState();
     }
 
+    private void SearchFilter_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (_updatingFilters) return;
+        _filterTimer.Stop();
+        _filterTimer.Start();
+    }
+
     private void FilterChanged_Handler(object sender, EventArgs e)
     {
+        if (_updatingFilters) return;
+        _filterTimer.Stop();
         ApplyFilter();
         SaveGuiSessionState();
     }
 
     private void BtnResetFilters_Click(object sender, RoutedEventArgs e)
     {
+        _filterTimer.Stop();
+        _updatingFilters = true;
+        _savedBase = _savedApp = null;
         TxtSearchFilter.Text = string.Empty;
         _currentStatusFilter = "ALL";
         ChipAll.IsChecked = true;
@@ -935,13 +1057,13 @@ public partial class MainWindow : Window
         TglShowAllUsers.IsChecked = false;
         if (CmbBaseFilter.Items.Count > 0) CmbBaseFilter.SelectedIndex = 0;
         if (CmbAppFilter.Items.Count > 0) CmbAppFilter.SelectedIndex = 0;
+        _updatingFilters = false;
         ApplyFilter();
         SaveGuiSessionState();
     }
 
     private void ApplyFilter()
     {
-        _viewSessions.Clear();
         string filter = TxtSearchFilter.Text.Trim();
         string selectedBase = CmbBaseFilter?.SelectedItem as string ?? "Все базы";
         string selectedApp = CmbAppFilter?.SelectedItem as string ?? "Все клиенты";
@@ -990,25 +1112,41 @@ public partial class MainWindow : Window
             .ThenBy(s => s.SessionId)
             .ToList();
 
-        foreach (var s in sorted)
+        _viewSessions.ReplaceWith(sorted);
+        EmptySessions.Visibility = sorted.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_hasSnapshot)
         {
-            _viewSessions.Add(s);
+            TxtEmptyTitle.Text = _allSessions.Count == 0 ? "Сеансов нет" : "Сеансы не найдены";
+            TxtEmptyHint.Text = _allSessions.Count == 0 ? "На опрошенных серверах сейчас нет сеансов." : "Измените поиск или сбросьте фильтры.";
         }
+        TxtFilteredStatus.Text = $"Показано {_viewSessions.Count} из {_allSessions.Count}";
+    }
 
-        TxtFilteredStatus.Text = $"Показано: {_viewSessions.Count} из {_allSessions.Count}";
+    private sealed class SessionRows : ObservableCollection<V8SessionInfo>
+    {
+        public void ReplaceWith(List<V8SessionInfo> rows)
+        {
+            if (Count == 0 && rows.Count == 0) return;
+            Items.Clear();
+            foreach (var row in rows) Items.Add(row);
+            OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+            OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
     }
 
     #region Export Functions (JSONL & Excel)
 
     private async void BtnExportJson_Click(object sender, RoutedEventArgs e)
     {
+        if (_exportInProgress) return;
         var selected = GridSessions.SelectedItems.OfType<V8SessionInfo>().ToList();
         var isSelected = selected.Count > 0;
         var itemsToExport = isSelected ? selected : _viewSessions.ToList();
 
         if (itemsToExport.Count == 0)
         {
-            MessageBox.Show(this, "Нет данных для экспорта! Сначала выполните сканирование сеансов.", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "Нет данных для экспорта! Сначала выполните сканирование сеансов.", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -1019,55 +1157,61 @@ public partial class MainWindow : Window
             FileName = $"ones_sessions_{DateTime.Now:yyyyMMdd_HHmmss}.jsonl"
         };
 
-        if (saveDialog.ShowDialog() == true)
+        if (saveDialog.ShowDialog(this) == true)
         {
+            _exportInProgress = true;
             try
             {
-                var isJsonLines = saveDialog.FileName.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase);
-                if (isJsonLines)
+                var path = saveDialog.FileName;
+                await Task.Run(async () =>
                 {
-                    var compactOptions = new JsonSerializerOptions
+                    var isJsonLines = path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase);
+                    if (isJsonLines)
                     {
-                        WriteIndented = false,
-                        Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
-                    };
-                    var sb = new StringBuilder();
-                    foreach (var item in itemsToExport)
-                    {
-                        sb.AppendLine(JsonSerializer.Serialize(item, compactOptions));
+                        var compactOptions = new JsonSerializerOptions
+                        {
+                            WriteIndented = false,
+                            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+                        };
+                        var sb = new StringBuilder();
+                        foreach (var item in itemsToExport)
+                        {
+                            sb.AppendLine(JsonSerializer.Serialize(item, compactOptions));
+                        }
+                        await File.WriteAllTextAsync(path, sb.ToString(), Encoding.UTF8);
                     }
-                    await File.WriteAllTextAsync(saveDialog.FileName, sb.ToString(), Encoding.UTF8);
-                }
-                else
-                {
-                    var prettyOptions = new JsonSerializerOptions
+                    else
                     {
-                        WriteIndented = true,
-                        Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
-                    };
-                    var json = JsonSerializer.Serialize(itemsToExport, prettyOptions);
-                    await File.WriteAllTextAsync(saveDialog.FileName, json, Encoding.UTF8);
-                }
+                        var prettyOptions = new JsonSerializerOptions
+                        {
+                            WriteIndented = true,
+                            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+                        };
+                        var json = JsonSerializer.Serialize(itemsToExport, prettyOptions);
+                        await File.WriteAllTextAsync(path, json, Encoding.UTF8);
+                    }
+                });
 
-                MessageBox.Show(this, $"Экспорт успешно завершен!\n\n• Сохранено записей: {itemsToExport.Count}\n• Файл: {saveDialog.FileName}", "Экспорт в JSON", MessageBoxButton.OK, MessageBoxImage.Information);
                 TxtStatusMessage.Text = $"Экспортировано {itemsToExport.Count} сеансов в {Path.GetFileName(saveDialog.FileName)}.";
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, $"Ошибка экспорта в JSON:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Ошибка экспорта в JSON:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.None);
             }
+            finally { _exportInProgress = false; }
         }
     }
 
-    private void BtnExportExcel_Click(object sender, RoutedEventArgs e)
+    private async void BtnExportExcel_Click(object sender, RoutedEventArgs e)
     {
+        if (_exportInProgress) return;
         var selected = GridSessions.SelectedItems.OfType<V8SessionInfo>().ToList();
         var isSelected = selected.Count > 0;
         var itemsToExport = isSelected ? selected : _viewSessions.ToList();
 
         if (itemsToExport.Count == 0)
         {
-            MessageBox.Show(this, "Нет данных для экспорта! Сначала выполните сканирование сеансов.", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "Нет данных для экспорта! Сначала выполните сканирование сеансов.", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -1078,36 +1222,29 @@ public partial class MainWindow : Window
             FileName = $"ones_sessions_{DateTime.Now:yyyyMMdd_HHmmss}.xlsx"
         };
 
-        if (saveDialog.ShowDialog() == true)
+        if (saveDialog.ShowDialog(this) == true)
         {
+            _exportInProgress = true;
             try
             {
-                ExcelExportService.ExportSessionsToExcel(saveDialog.FileName, itemsToExport);
-                MessageBox.Show(this, $"Экспорт в Excel успешно завершен!\n\n• Сохранено строк: {itemsToExport.Count}\n• Файл: {saveDialog.FileName}", "Экспорт в Excel", MessageBoxButton.OK, MessageBoxImage.Information);
+                await Task.Run(() => ExcelExportService.ExportSessionsToExcel(saveDialog.FileName, itemsToExport));
                 TxtStatusMessage.Text = $"Экспортировано {itemsToExport.Count} сеансов в {Path.GetFileName(saveDialog.FileName)}.";
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, $"Ошибка экспорта в Excel:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Ошибка экспорта в Excel:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.None);
             }
+            finally { _exportInProgress = false; }
         }
     }
 
     #endregion
 
-    private void BtnCleanMemory_Click(object sender, RoutedEventArgs e)
-    {
-        GC.Collect(2, GCCollectionMode.Forced, true, true);
-        GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Forced, true, true);
-        TxtStatusMessage.Text = "Кэш оперативной памяти сброшен.";
-    }
-
-    private void TgLink_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private void TgLink_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            Process.Start(new ProcessStartInfo("https://t.me/DarkSailas") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo("https://github.com/DarkSailas") { UseShellExecute = true });
         }
         catch { }
     }
@@ -1122,7 +1259,7 @@ public partial class MainWindow : Window
             {
                 if (scheduleDaily && CfgScheduleEnabled.IsChecked == true)
                 {
-                    MessageBox.Show(this, "Укажите время запуска очистки в формате ЧЧ:ММ, например 03:00.", "Расписание", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(this, "Укажите время запуска очистки в формате ЧЧ:ММ, например 03:00.", "Расписание", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
                 dailyTime = CleanSchedule.DefaultDailyTime;
@@ -1132,7 +1269,7 @@ public partial class MainWindow : Window
             {
                 if (!scheduleDaily && CfgScheduleEnabled.IsChecked == true)
                 {
-                    MessageBox.Show(this, "Укажите интервал очистки целым числом не меньше 1.", "Расписание", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(this, "Укажите интервал очистки целым числом не меньше 1.", "Расписание", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
                 scheduleInterval = 60;
@@ -1196,7 +1333,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Ошибка сохранения параметров:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Ошибка сохранения параметров:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.None);
         }
     }
 
@@ -1333,21 +1470,38 @@ public partial class MainWindow : Window
         if (GridSessions.SelectedItem is V8SessionInfo s)
             Clipboard.SetText(s.SessionId.ToString());
     }
-    private void HandleRacLogMessage(string msg)
+    private const int RacLogMaxLength = 120_000;
+
+    private void HandleRacLogMessage(string message)
     {
-        Dispatcher.InvokeAsync(() =>
+        const int maxEntryLength = 16_000;
+        _racLog.Enqueue(message.Length > maxEntryLength ? message[..maxEntryLength] + " …" : message);
+    }
+
+    private void FlushRacLog()
+    {
+        if (_racLog.IsEmpty) return;
+        var batch = new StringBuilder();
+        while (batch.Length < RacLogMaxLength && _racLog.TryDequeue(out var line))
+            batch.AppendLine(line);
+
+        if (TxtRacLogConsole.Text.Length + batch.Length > RacLogMaxLength)
         {
-            if (TxtRacLogConsole != null)
-            {
-                TxtRacLogConsole.AppendText(msg + Environment.NewLine);
-                TxtRacLogConsole.ScrollToEnd();
-            }
-        });
+            var combined = TxtRacLogConsole.Text + batch;
+            int cut = combined.IndexOf('\n', combined.Length - RacLogMaxLength);
+            TxtRacLogConsole.Text = cut >= 0 ? combined[(cut + 1)..] : combined[^RacLogMaxLength..];
+        }
+        else
+        {
+            TxtRacLogConsole.AppendText(batch.ToString());
+        }
+        TxtRacLogConsole.ScrollToEnd();
     }
 
     private void BtnClearRacLog_Click(object sender, RoutedEventArgs e)
     {
-        if (TxtRacLogConsole != null) TxtRacLogConsole.Clear();
+        _racLog.Clear();
+        TxtRacLogConsole.Clear();
     }
 
     private void BtnCopyRacLog_Click(object sender, RoutedEventArgs e)
@@ -1360,9 +1514,16 @@ public partial class MainWindow : Window
     }
     private void GridSessions_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (Keyboard.Modifiers != ModifierKeys.None) return;
+
         if (e.Key == Key.Escape)
         {
             GridSessions.UnselectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Delete && BtnTerminateSelected.IsEnabled && GridSessions.SelectedItems.Count > 0)
+        {
+            BtnTerminateSelected_Click(sender, e);
             e.Handled = true;
         }
     }
@@ -1382,8 +1543,10 @@ public partial class MainWindow : Window
 
     private async void BtnTestRac_Click(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginOperation()) return;
+        BtnTestRac.IsEnabled = false;
         TxtStatusMessage.Text = "Выполняется диагностический тест RAC...";
-        DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xF9, 0x73, 0x16));
+        DotStatus.Fill = (Brush)FindResource("StatusSleepingFg");
 
         try
         {
@@ -1394,30 +1557,39 @@ public partial class MainWindow : Window
                 RacProcessExecutor.Log($"=== ДИАГНОСТИЧЕСКИЙ ТЕСТ ДЛЯ СЕРВЕРА: {ep.DisplayAddress} ===");
                 try
                 {
-                    string res = await executor.ExecuteRacAsync(RasClient.BuildClusterListArguments(ep), ep.RacPath);
+                    string res = await Task.Run(async () =>
+                        await executor.ExecuteRacAsync(RasClient.BuildClusterListArguments(ep), ep.RacPath, _lifetimeCts.Token),
+                        _lifetimeCts.Token);
                     RacProcessExecutor.Log($"[РЕЗУЛЬТАТ CLUSTER LIST]:\n{res}");
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     RacProcessExecutor.Log($"[ОШИБКА ДИАГНОСТИКИ]: {ex.Message}");
                 }
             }
             TxtStatusMessage.Text = "Диагностический тест RAC завершен. Смотрите журнал.";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81));
+            DotStatus.Fill = (Brush)FindResource("StatusActiveFg");
         }
+        catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested) { }
         catch (Exception ex)
         {
             TxtStatusMessage.Text = $"Ошибка теста: {ex.Message}";
-            DotStatus.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+            DotStatus.Fill = (Brush)FindResource("StatusFrozenFg");
+        }
+        finally
+        {
+            BtnTestRac.IsEnabled = true;
+            EndOperation();
         }
     }
+
     private void SetSettingsDirty(bool dirty)
     {
         _isSettingsDirty = dirty;
         if (BtnSaveSettings != null)
         {
             BtnSaveSettings.IsEnabled = dirty;
-            BtnSaveSettings.Style = (Style)FindResource(dirty ? "ShadcnOrangeButton" : "ShadcnSecondaryButton");
+            BtnSaveSettings.Style = (Style)FindResource(dirty ? "PendingButton" : "SecondaryButton");
         }
     }
 

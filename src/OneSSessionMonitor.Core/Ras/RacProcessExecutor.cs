@@ -414,6 +414,7 @@ public sealed class RacProcessExecutor(ILogger<RacProcessExecutor>? logger = nul
         }
 
         using var process = new Process { StartInfo = psi };
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             process.Start();
@@ -429,13 +430,14 @@ public sealed class RacProcessExecutor(ILogger<RacProcessExecutor>? logger = nul
         using var stdoutMs = new MemoryStream();
         using var stderrMs = new MemoryStream();
 
-        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(stdoutMs, cancellationToken);
-        var stderrTask = process.StandardError.BaseStream.CopyToAsync(stderrMs, cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var stdoutTask = process.StandardOutput.BaseStream.CopyToAsync(stdoutMs, timeout.Token);
+        var stderrTask = process.StandardError.BaseStream.CopyToAsync(stderrMs, timeout.Token);
 
         try
         {
-            await Task.WhenAll(stdoutTask, stderrTask);
-            await process.WaitForExitAsync(cancellationToken);
+            await Task.WhenAll(stdoutTask, stderrTask, process.WaitForExitAsync(timeout.Token)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -445,6 +447,12 @@ public sealed class RacProcessExecutor(ILogger<RacProcessExecutor>? logger = nul
             }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
+            if (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested)
+            {
+                const string message = "RAC не завершился за 30 секунд.";
+                Log($"[ТАЙМ-АУТ RAC] {message}");
+                throw new TimeoutException(message);
+            }
             throw;
         }
 
